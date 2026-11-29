@@ -21,6 +21,7 @@ This document explains **everything** about this project - from basic networking
 11. [Understanding the Output](#11-understanding-the-output)
 12. [Extending the Project](#12-extending-the-project)
 13. [Render Keep-Alive](#13-render-keep-alive-github-actions)
+14. [System Analysis](#14-system-analysis-live-view-of-this-machine)
 
 ---
 
@@ -1122,6 +1123,35 @@ To test the scheduled workflow immediately, open **Actions → Keep Render Awake
 - Render's free tier provides about 750 instance hours per month per workspace, enough for one always-on service but not several.
 - Render's free-tier policies can change; check the current Render documentation.
 - A paid Render instance does not sleep and is the better option for an important service.
+
+---
+
+## 14. System Analysis (live view of this machine)
+
+The dashboard has a **System analysis** button. It samples the machine that runs the FastAPI server once a second and streams what it finds:
+
+- every process, grouped by app name, with CPU, memory, disk I/O and the number of open connections
+- which remote hosts each app talks to, named by port and reverse DNS and mapped to the same app families the C++ engine uses for SNI (Google, GitHub, Netflix, ...)
+- listening ports, per-interface download/upload rates, and every connection that opens or closes during the scan
+- optionally a live packet capture (Scapy) that is run through the C++ engine afterwards, with each classified flow matched back to the local process that owned the socket
+
+The terminal shows the raw stream and the diagram draws host → apps → destinations, with line width set by open connections.
+
+| Endpoint | Purpose |
+| --- | --- |
+| `GET /system-analysis/status` | Whether the scan is allowed here, admin rights, capture support |
+| `POST /system-analysis-stream` | SSE stream: `sys_start`, `log`, `sys_snapshot`, `sys_capture`, engine events, `sys_complete`. Body: `{"duration": 5-120, "capture": false, "resolve_dns": true}` |
+
+**Privacy and safety.** A process and socket list is sensitive, so the endpoint answers only a browser on the same machine (`127.0.0.1` / `::1`). On a public deployment such as Render it returns 403. Set `DPI_ENABLE_SYSTEM_ANALYSIS=1` to allow remote clients, or `0` to turn it off everywhere. The scan is read-only and never signals or changes a process.
+
+**Permissions.** Without admin/root some processes hide their sockets (macOS hides most of them); the terminal reports how many. Live capture always needs admin/root (or `CAP_NET_RAW` on Linux); on Windows install Npcap. Run locally with:
+
+```bash
+python -m pip install -r requirements.txt
+sudo python -m uvicorn web.main:app --host 127.0.0.1 --port 8000   # sudo only for live capture
+```
+
+Capture runs also accept policy fields now: `block_app`, `block_ip`, `block_domain` (exact or `*.example.com`), `lbs` and `fps` (1-4), on `/analyze-stream` and `/analyze-sample-stream`. Values are validated before they reach the engine's command line.
 
 ---
 
