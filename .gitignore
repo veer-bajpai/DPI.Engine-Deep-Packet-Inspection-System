@@ -1,2 +1,11 @@
 
 .venv2/
+
+__pycache__/
+*.pyc
+build/
+/dpi_engine
+/dpi_engine.exe
+filtered_test.pcap
+output.pcap
+.venv/

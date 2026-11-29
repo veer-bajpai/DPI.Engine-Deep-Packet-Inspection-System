@@ -1,3 +1,0 @@
-dpi_unit_tests 1 0.0511473
-dpi_scale_integration 1 9.3748
----
