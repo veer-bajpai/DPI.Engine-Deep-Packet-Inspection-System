@@ -1,17 +1,19 @@
 import asyncio
 import json
+import os
 import re
+import socket
 import struct
 import subprocess
 import tempfile
 import time
 import uuid
 from datetime import datetime, timezone
-from ipaddress import IPv6Address
+from ipaddress import IPv4Address, IPv6Address
 from io import BytesIO
 from pathlib import Path
 from xml.sax.saxutils import escape
-from fastapi import FastAPI, UploadFile, File, HTTPException
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 from reportlab.lib import colors
@@ -288,118 +290,208 @@ def sse_event(payload):
     return f"data: {json.dumps(payload, ensure_ascii=True)}\n\n"
 
 
-def stream_engine(input_path, output_path, total_packets, cleanup_input):
-    async def generate_events():
-        process = None
-        lines = []
-        flow_records = []
+ENGINE_APPS = (
+    "HTTP", "HTTPS", "DNS", "TLS", "QUIC", "Google", "Facebook", "YouTube", "Twitter/X",
+    "Instagram", "Netflix", "Amazon", "Microsoft", "Apple", "WhatsApp", "Telegram",
+    "TikTok", "Spotify", "Zoom", "Discord", "GitHub", "Cloudflare",
+)
+DOMAIN_RULE = re.compile(r"^(\*\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$")
+FP_STOPPED = re.compile(r"\[FP(\d+)\] Stopped \(processed (\d+) packets\)")
+LB_STARTED = re.compile(r"\[LB(\d+)\] Started \(serving FP(\d+)-FP(\d+)\)")
+
+
+class EngineOptions(BaseModel):
+    block_apps: list[str] = Field(default_factory=list)
+    block_ips: list[str] = Field(default_factory=list)
+    block_domains: list[str] = Field(default_factory=list)
+    lbs: int = 2
+    fps: int = 2
+
+    @property
+    def workers(self):
+        return self.lbs * self.fps
+
+    def args(self):
+        argv = []
+        for app_name in self.block_apps:
+            argv += ["--block-app", app_name]
+        for ip in self.block_ips:
+            argv += ["--block-ip", ip]
+        for domain in self.block_domains:
+            argv += ["--block-domain", domain]
+        return argv + ["--lbs", str(self.lbs), "--fps", str(self.fps)]
+
+
+def _split(values):
+    out = []
+    for value in values or []:
+        out += [part for part in re.split(r"[\s,]+", value.strip()) if part]
+    return out
+
+
+def parse_engine_options(block_app=None, block_ip=None, block_domain=None, lbs=2, fps=2):
+    """Validate dashboard policy fields before they reach the engine's argv."""
+    apps = _split(block_app)
+    for name in apps:
+        if name not in ENGINE_APPS:
+            raise HTTPException(400, f"Unknown application '{name}'.")
+    ips = _split(block_ip)
+    for ip in ips:
+        try:
+            IPv4Address(ip)
+        except ValueError:
+            raise HTTPException(400, f"'{ip}' is not an IPv4 address.") from None
+    domains = [d.lower() for d in _split(block_domain)]
+    for domain in domains:
+        if len(domain) > 253 or not DOMAIN_RULE.match(domain):
+            raise HTTPException(400, f"'{domain}' is not a domain or *.domain pattern.")
+    if not (1 <= lbs <= 4 and 1 <= fps <= 4):
+        raise HTTPException(400, "Load balancers and fast paths per balancer must each be 1 to 4.")
+    if len(apps) + len(ips) + len(domains) > 64:
+        raise HTTPException(400, "At most 64 rules per run.")
+    return EngineOptions(block_apps=apps, block_ips=ips, block_domains=domains, lbs=lbs, fps=fps)
+
+
+def find_engine():
+    engine_candidates = (
+        Path("./dpi_engine.exe"),
+        Path("./build/Debug/dpi_engine.exe"),
+        Path("./build/Release/dpi_engine.exe"),
+        Path("./dpi_engine"),
+        Path("./build/dpi_engine"),
+    )
+    return next((candidate for candidate in engine_candidates if candidate.is_file()), None)
+
+
+async def engine_events(input_path, output_path, total_packets, options=None):
+    """Run the C++ engine on a capture and yield dashboard events as dicts."""
+    options = options or EngineOptions()
+    process = None
+    lines = []
+    flow_records = []
+    fp_processed = {}
+    started_at = time.perf_counter()
+    try:
+        engine_path = find_engine()
+        if engine_path is None:
+            raise FileNotFoundError("DPI engine executable was not found.")
+
+        process = subprocess.Popen(
+            [str(engine_path.resolve()), str(input_path), str(output_path), *options.args()],
+            stdout=asyncio.subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            bufsize=0,
+        )
+        if process.stdout is None:
+            raise RuntimeError("DPI process stdout pipe was not created.")
         started_at = time.perf_counter()
+        yield {
+            "type": "start",
+            "total_packets": total_packets,
+            "workers": options.workers,
+            "lbs": options.lbs,
+            "fps": options.fps,
+            "rules": options.model_dump(exclude={"lbs", "fps"}),
+        }
+
+        while line := await asyncio.to_thread(process.stdout.readline):
+            text = line.decode("utf-8", errors="replace").rstrip()
+            if text.startswith("DPI_FLOW\t"):
+                fields = text.split("\t")
+                if len(fields) != 11:
+                    raise ValueError("The DPI engine returned a malformed flow record.")
+                flow = {
+                    "source": f"{fields[1]}:{int(fields[2])}",
+                    "destination": f"{fields[3]}:{int(fields[4])}",
+                    "protocol": fields[5],
+                    "application": fields[6],
+                    "domain": fields[7],
+                    "action": fields[8],
+                    "packets": int(fields[9]),
+                    "bytes": int(fields[10]),
+                }
+                flow_records.append(flow)
+                yield {"type": "flow", "flow": flow}
+                continue
+
+            lines.append(text)
+            yield {"type": "log", "line": text}
+
+            progress = PROGRESS_PATTERN.search(text)
+            stopped = FP_STOPPED.search(text)
+            lb_started = LB_STARTED.search(text)
+            if progress:
+                completed = int(progress.group(1))
+                elapsed = max(time.perf_counter() - started_at, 0.000001)
+                yield {
+                    "type": "progress",
+                    "completed_packets": completed,
+                    "total_packets": total_packets,
+                    "elapsed_seconds": elapsed,
+                    "packets_per_second": completed / elapsed,
+                }
+            elif stopped:
+                fp_processed[int(stopped.group(1))] = int(stopped.group(2))
+                yield {"type": "worker", "role": "FP", "index": int(stopped.group(1)), "processed": int(stopped.group(2))}
+            elif lb_started:
+                yield {"type": "worker", "role": "LB", "index": int(lb_started.group(1)),
+                       "serves": [int(lb_started.group(2)), int(lb_started.group(3))]}
+            elif "All threads started" in text:
+                yield {"type": "stage", "stage": "workers", "message": "Worker pool online"}
+            elif "Starting packet processing" in text:
+                yield {"type": "stage", "stage": "inspection", "message": "Reading and inspecting packets"}
+            elif "Finished reading" in text:
+                yield {"type": "stage", "stage": "draining", "message": "Capture read complete; draining worker queues"}
+
+        return_code = await asyncio.to_thread(process.wait)
+        report = "\n".join(lines)
+        if return_code != 0:
+            details = next((line for line in reversed(lines) if line.strip()), "Engine exited without a report.")
+            yield {"type": "error", "message": details}
+            return
+
+        benchmark = re.search(r"Benchmark: packets=(\d+).*?elapsed_seconds=([\d.]+).*?packets_per_second=([\d.]+).*?fast_path_workers=(\d+)", report)
+        yield {
+            "type": "complete",
+            "report": report,
+            "packets": int(benchmark.group(1)) if benchmark else total_packets,
+            "elapsed_seconds": float(benchmark.group(2)) if benchmark else time.perf_counter() - started_at,
+            "packets_per_second": float(benchmark.group(3)) if benchmark else 0,
+            "workers": int(benchmark.group(4)) if benchmark else options.workers,
+            "lbs": options.lbs,
+            "fps": options.fps,
+            "fp_processed": [fp_processed.get(i, 0) for i in range(options.workers)],
+            "flow_count": len(flow_records),
+        }
+    except OSError as error:
+        details = str(error).strip() or type(error).__name__
+        yield {
+            "type": "error",
+            "message": f"The DPI process could not launch: {details}. Build the Windows CMake target or run the Docker/Linux demo.",
+        }
+    except Exception as error:
+        details = str(error).strip() or type(error).__name__
+        yield {"type": "error", "message": details}
+    finally:
+        if process is not None and process.poll() is None:
+            process.terminate()
+            await asyncio.to_thread(process.wait)
+
+
+def stream_engine(input_path, output_path, total_packets, cleanup_input, options=None):
+    async def generate_events():
         try:
             capture = input_path.read_bytes()
             if pcap_link_type(capture) == DLT_IEEE802_15_4_NOFCS:
                 for event in analyze_rpl_capture(capture):
                     yield sse_event(event)
                 return
-
-            engine_candidates = (
-                Path("./dpi_engine.exe"),
-                Path("./build/Debug/dpi_engine.exe"),
-                Path("./build/Release/dpi_engine.exe"),
-                Path("./dpi_engine"),
-            )
-            engine_path = next(
-                (candidate for candidate in engine_candidates if candidate.is_file()),
-                None,
-            )
-            if engine_path is None:
-                raise FileNotFoundError("DPI engine executable was not found.")
-
-            process = subprocess.Popen(
-                [str(engine_path.resolve()), str(input_path), str(output_path)],
-                stdout=asyncio.subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                bufsize=0,
-            )
-            if process.stdout is None:
-                raise RuntimeError("DPI process stdout pipe was not created.")
-            started_at = time.perf_counter()
-            yield sse_event({
-                "type": "start",
-                "total_packets": total_packets,
-                "workers": DPI_WORKER_COUNT,
-            })
-
-            while line := await asyncio.to_thread(process.stdout.readline):
-                text = line.decode("utf-8", errors="replace").rstrip()
-                if text.startswith("DPI_FLOW\t"):
-                    fields = text.split("\t")
-                    if len(fields) != 11:
-                        raise ValueError("The DPI engine returned a malformed flow record.")
-                    flow = {
-                        "source": f"{fields[1]}:{int(fields[2])}",
-                        "destination": f"{fields[3]}:{int(fields[4])}",
-                        "protocol": fields[5],
-                        "application": fields[6],
-                        "domain": fields[7],
-                        "action": fields[8],
-                        "packets": int(fields[9]),
-                        "bytes": int(fields[10]),
-                    }
-                    flow_records.append(flow)
-                    yield sse_event({"type": "flow", "flow": flow})
-                    continue
-
-                lines.append(text)
-                yield sse_event({"type": "log", "line": text})
-
-                progress = PROGRESS_PATTERN.search(text)
-                if progress:
-                    completed = int(progress.group(1))
-                    elapsed = max(time.perf_counter() - started_at, 0.000001)
-                    yield sse_event({
-                        "type": "progress",
-                        "completed_packets": completed,
-                        "total_packets": total_packets,
-                        "elapsed_seconds": elapsed,
-                        "packets_per_second": completed / elapsed,
-                    })
-                elif "All threads started" in text:
-                    yield sse_event({"type": "stage", "stage": "workers", "message": "Worker pool online"})
-                elif "Starting packet processing" in text:
-                    yield sse_event({"type": "stage", "stage": "inspection", "message": "Reading and inspecting packets"})
-                elif "Finished reading" in text:
-                    yield sse_event({"type": "stage", "stage": "draining", "message": "Capture read complete; draining worker queues"})
-
-            return_code = await asyncio.to_thread(process.wait)
-            report = "\n".join(lines)
-            if return_code != 0:
-                details = next((line for line in reversed(lines) if line.strip()), "Engine exited without a report.")
-                yield sse_event({"type": "error", "message": details})
-                return
-
-            benchmark = re.search(r"Benchmark: packets=(\d+).*?elapsed_seconds=([\d.]+).*?packets_per_second=([\d.]+).*?fast_path_workers=(\d+)", report)
-            yield sse_event({
-                "type": "complete",
-                "report": report,
-                "packets": int(benchmark.group(1)) if benchmark else total_packets,
-                "elapsed_seconds": float(benchmark.group(2)) if benchmark else time.perf_counter() - started_at,
-                "packets_per_second": float(benchmark.group(3)) if benchmark else 0,
-                "workers": int(benchmark.group(4)) if benchmark else DPI_WORKER_COUNT,
-                "flow_count": len(flow_records),
-            })
-        except OSError as error:
-            details = str(error).strip() or type(error).__name__
-            yield sse_event({
-                "type": "error",
-                "message": f"The DPI process could not launch: {details}. Build the Windows CMake target or run the Docker/Linux demo.",
-            })
+            async for event in engine_events(input_path, output_path, total_packets, options):
+                yield sse_event(event)
         except Exception as error:
             details = str(error).strip() or type(error).__name__
             yield sse_event({"type": "error", "message": details})
         finally:
-            if process is not None and process.poll() is None:
-                process.terminate()
-                await asyncio.to_thread(process.wait)
             if cleanup_input:
                 input_path.unlink(missing_ok=True)
             output_path.unlink(missing_ok=True)
@@ -412,7 +504,15 @@ def stream_engine(input_path, output_path, total_packets, cleanup_input):
 
 
 @app.post("/analyze-stream")
-async def analyze_stream(file: UploadFile = File(...)):
+async def analyze_stream(
+    file: UploadFile = File(...),
+    block_app: list[str] = Form(default=[]),
+    block_ip: list[str] = Form(default=[]),
+    block_domain: list[str] = Form(default=[]),
+    lbs: int = Form(default=2),
+    fps: int = Form(default=2),
+):
+    options = parse_engine_options(block_app, block_ip, block_domain, lbs, fps)
     contents = await file.read()
     if len(contents) > MAX_SIZE_MB * 1024 * 1024:
         raise HTTPException(413, f"File exceeds {MAX_SIZE_MB}MB limit")
@@ -427,11 +527,18 @@ async def analyze_stream(file: UploadFile = File(...)):
     input_path = UPLOAD_DIR / f"{job_id}_in.pcap"
     output_path = UPLOAD_DIR / f"{job_id}_out.pcap"
     input_path.write_bytes(contents)
-    return stream_engine(input_path, output_path, total_packets, cleanup_input=True)
+    return stream_engine(input_path, output_path, total_packets, cleanup_input=True, options=options)
 
 
 @app.post("/analyze-sample-stream")
-async def analyze_sample_stream():
+async def analyze_sample_stream(
+    block_app: list[str] = Form(default=[]),
+    block_ip: list[str] = Form(default=[]),
+    block_domain: list[str] = Form(default=[]),
+    lbs: int = Form(default=2),
+    fps: int = Form(default=2),
+):
+    options = parse_engine_options(block_app, block_ip, block_domain, lbs, fps)
     input_path = Path("test_dpi.pcap").resolve()
     if not input_path.is_file():
         raise HTTPException(404, "Bundled sample capture is missing.")
@@ -441,7 +548,7 @@ async def analyze_sample_stream():
         raise HTTPException(400, str(error)) from error
 
     output_path = UPLOAD_DIR / f"{uuid.uuid4()}_sample_out.pcap"
-    return stream_engine(input_path, output_path, total_packets, cleanup_input=False)
+    return stream_engine(input_path, output_path, total_packets, cleanup_input=False, options=options)
 
 
 @app.post("/analyze-rpl-sample-stream")
@@ -460,6 +567,89 @@ async def analyze_rpl_sample_stream():
 
     output_path = UPLOAD_DIR / f"{uuid.uuid4()}_rpl_sample_out.pcap"
     return stream_engine(input_path, output_path, total_packets, cleanup_input=False)
+
+
+# ---------------------------------------------------------------------------
+# System analysis: the machine this server runs on
+# ---------------------------------------------------------------------------
+
+SYSTEM_ANALYSIS_ENV = "DPI_ENABLE_SYSTEM_ANALYSIS"
+_system_run_lock = asyncio.Lock()
+
+
+def system_analysis_allowed(request: Request):
+    """Process and socket inventories are sensitive. Allow them only to a
+    browser on the same machine, unless the operator opts in explicitly."""
+    flag = os.environ.get(SYSTEM_ANALYSIS_ENV, "").strip().lower()
+    if flag in {"0", "false", "off", "no"}:
+        return False, "System analysis is turned off on this server."
+    if flag in {"1", "true", "on", "yes"}:
+        return True, ""
+    client = request.client.host if request.client else ""
+    if client in {"127.0.0.1", "::1", "localhost", "testclient"}:
+        return True, ""
+    return False, (
+        "System analysis only runs for a browser on the same machine as the server. "
+        f"Run the dashboard locally, or set {SYSTEM_ANALYSIS_ENV}=1 if you really want to expose it."
+    )
+
+
+@app.get("/system-analysis/status")
+def system_analysis_status(request: Request):
+    allowed, reason = system_analysis_allowed(request)
+    from web.system_analysis import _is_admin
+    try:
+        import scapy  # noqa: F401
+        scapy_ok = True
+    except Exception:
+        scapy_ok = False
+    return {
+        "allowed": allowed,
+        "reason": reason,
+        "host": socket.gethostname() if allowed else None,
+        "capture_available": scapy_ok,
+        "is_admin": _is_admin() if allowed else None,
+        "engine_found": find_engine() is not None,
+        "busy": _system_run_lock.locked(),
+    }
+
+
+class SystemAnalysisRequest(BaseModel):
+    duration: int = Field(default=20, ge=5, le=120)
+    capture: bool = False
+    resolve_dns: bool = True
+
+
+@app.post("/system-analysis-stream")
+async def system_analysis_stream(request: Request, payload: SystemAnalysisRequest | None = None):
+    allowed, reason = system_analysis_allowed(request)
+    if not allowed:
+        raise HTTPException(403, reason)
+    if _system_run_lock.locked():
+        raise HTTPException(409, "A system analysis is already running.")
+    payload = payload or SystemAnalysisRequest()
+    from web.system_analysis import system_events
+
+    async def run_engine(input_path, output_path, total_packets):
+        async for event in engine_events(input_path, output_path, total_packets):
+            yield event
+
+    async def generate():
+        async with _system_run_lock:
+            try:
+                async for event in system_events(payload.duration, payload.capture, payload.resolve_dns, run_engine, UPLOAD_DIR):
+                    if await request.is_disconnected():
+                        break
+                    yield sse_event(event)
+            except Exception as error:
+                details = str(error).strip() or type(error).__name__
+                yield sse_event({"type": "error", "message": details})
+
+    return StreamingResponse(
+        generate(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 @app.post("/export-pdf")
